@@ -22,17 +22,17 @@ module Amstrad_motherboard
 	input         clk,
 	input         ce_16,
 
-	input   [6:0] joy1,
-	input   [6:0] joy2,
-	input         right_shift_mod,
-	input         keypad_mod,
-	input  [10:0] ps2_key,
-	input  [24:0] ps2_mouse,
+	// CPC4MEGA65 exception (ver doc/m2m/exceptions.md): el submodulo "hid" original
+	// (traductor PS/2 -> matriz, instanciado mas abajo) se ha quitado. joy1/joy2/
+	// right_shift_mod/keypad_mod/ps2_key/ps2_mouse/key_nmi/key_reset/Fn se han quitado
+	// con el (sin uso en M1 - ni joystick ni raton ni atajos NMI/reset por teclado; ver
+	// milestones). kbd_row_o/kbd_col_i sustituyen la matriz interna que "hid" generaba:
+	// mismo papel que Y/X en rtl/hid.sv, ahora expuestos al top level para que
+	// CORE/vhdl/keyboard.vhd (MEGA65-nativo) los alimente directamente.
+	output  [3:0] kbd_row_o,
+	input   [7:0] kbd_col_i,
 	output        joy1_sel,
 	output        joy2_sel,
-	output        key_nmi,
-	output        key_reset,
-	output  [9:0] Fn,
 
 	input   [3:0] ppi_jumpers,
 	input         crtc_type,
@@ -193,7 +193,12 @@ wire [14:0] crtc_vram_addr = {MA[13:12], RA[2:0], MA[9:0]};
 reg vram_bs;
 reg [7:0] vram_d;
 reg [7:0] vram_din_shift;
-always @(posedge clk) begin
+// CPC4MEGA65 exception (ver doc/m2m/exceptions.md): bloque nombrado (": video_fetch") en vez
+// de dejarlo sin nombre - Vivado exige nombre de bloque para declarar "reg cas_n_old" dentro
+// (Synth 8-10632, "declarations are not allowed in an unnamed block"), y este fichero no se
+// puede marcar SystemVerilog entero para arreglarlo de otra forma porque instancia T80pa con
+// un puerto llamado ".do(D)" mas abajo - "do" es palabra reservada en SystemVerilog.
+always @(posedge clk) begin : video_fetch
 	// simulate two 8-bit fetches in the vram cycle
 	reg cas_n_old;
 	cas_n_old <= cas_n;
@@ -359,7 +364,7 @@ YM2149 PSG
 	.CHANNEL_B(ch_b),
 	.CHANNEL_C(ch_c),
 
-	.IOA_in(kbd_out),
+	.IOA_in(kbd_col_i),
 	.IOB_in(8'hFF),
 
 	.SNA_LOAD(sna_load),
@@ -367,27 +372,10 @@ YM2149 PSG
 	.SNA_REGS(sna_psg_regs)
 );
 
-wire [7:0] kbd_out;
-hid HID
-(
-	.reset(reset),
-	.clk(clk),
-	
-	.right_shift_mod(right_shift_mod),
-	.keypad_mod(keypad_mod),
-
-	.ps2_key(ps2_key),
-	.ps2_mouse(ps2_mouse),
-
-	.joystick1(joy1),
-	.joystick2(joy2),
-
-	.Y(portC[3:0]),
-	.X(kbd_out),
-	.key_nmi(key_nmi),
-	.key_reset(key_reset),
-	.Fn(Fn)
-);
+// CPC4MEGA65 exception (ver doc/m2m/exceptions.md): submodulo "hid" original quitado -
+// kbd_row_o/kbd_col_i sustituyen su matriz Y/X, ahora resuelta por CORE/vhdl/keyboard.vhd
+// (MEGA65-nativo) fuera de este fichero.
+assign kbd_row_o = portC[3:0];
 
 assign joy1_sel = (portC[3:0] == 9);
 assign joy2_sel = (portC[3:0] == 6);
