@@ -33,6 +33,16 @@ module u765 #(parameter CYCLES = 20'd4000, SPECCY_SPEEDLOCK_HACK = 0)
 (
 	input            clk_sys,   // sys clock
 	input            ce,        // chip enable
+	// CPC4MEGA65: reloj del lado SD (en M2M, el de QNICE). En MiSTer no existe porque alli
+	// el lado SD tambien va con clk_sys; ver doc/m2m/exceptions.md. Solo lo usa el puerto A
+	// de los dos buffers, que es lo unico que el firmware toca de forma combinacional
+	// (pone sd_buff_addr y lee sd_buff_din en el mismo acceso).
+	input            clk_sd,    // SD-side clock (QNICE domain under M2M)
+	// CPC4MEGA65: los 3 bits que eligen destino de una escritura del puerto A de los buffers
+	// ({sd_buff_type, tinfo_ds0, tinfo_hds}). Salen en dominio clk_sys y vuelven ya
+	// sincronizados a clk_sd; el CDC lo instancia main.vhd para que lleve restricciones.
+	output     [2:0] sd_sel_o,
+	input      [2:0] sd_sel_sd_i,
 	input            reset,	    // reset
 	input      [1:0] ready,     // disk is inserted in MiST(er)
 	input      [1:0] motor,     // drive motor
@@ -50,7 +60,17 @@ module u765 #(parameter CYCLES = 20'd4000, SPECCY_SPEEDLOCK_HACK = 0)
 	output reg[31:0] sd_lba,
 	output reg [1:0] sd_rd,
 	output reg [1:0] sd_wr,
+	// CPC4MEGA65: sd_ack tiene DOS consumidores en DOS dominios distintos, y por eso son dos
+	// puertos. En MiSTer daba igual porque todo el modulo iba con clk_sys.
+	//   sd_ack     -> habilitacion de escritura del puerto A de los buffers: dominio clk_sd
+	//                 (QNICE). Se usa tal cual, sin sincronizar: ya nace en ese dominio.
+	//   sd_ack_sys -> cadena "ack" de sdcontrol, que es dominio clk_sys (core). Tiene que
+	//                 llegar ya sincronizado desde fuera (xpm_cdc_single en main.vhd).
+	// Alimentar el puerto A con la version sincronizada al core seria un cruce de dominio
+	// nuevo hacia el ENBWREN de una BRAM relojada por QNICE - error cometido y medido en la
+	// segunda build de M2 (WNS -3.12 ns justo en ese camino).
 	input            sd_ack,
+	input            sd_ack_sys,
 	input      [8:0] sd_buff_addr,
 	input      [7:0] sd_buff_dout,
 	output     [7:0] sd_buff_din,
@@ -170,15 +190,27 @@ reg          sd_buff_type;
 reg          tinfo_hds, tinfo_ds0, tinfo_lock, tinfo_wait;
 reg          hds, ds0;
 
+// CPC4MEGA65: sd_buff_type/tinfo_ds0/tinfo_hds se generan en dominio core pero seleccionan
+// el destino de las escrituras del puerto A, que ahora va con clk_sd. En vez de sincronizarlos
+// aqui con FFs a mano, salen por sd_sel_o y vuelven ya sincronizados por sd_sel_sd_i: el CDC
+// lo hace main.vhd con xpm_cdc_array_single. No es cosmetica - un sincronizador escrito en RTL
+// plano no lleva restricciones asociadas, asi que Vivado analiza el cruce como si fuera
+// sincrono y lo reporta como violacion de timing (visto de verdad en la primera build de M2:
+// WNS -3.6 ns en estos tres caminos). Los macros XPM traen sus propias restricciones.
+assign sd_sel_o = {sd_buff_type, tinfo_ds0, tinfo_hds};
+wire sd_buff_type_sd = sd_sel_sd_i[2];
+wire tinfo_ds0_sd    = sd_sel_sd_i[1];
+wire tinfo_hds_sd    = sd_sel_sd_i[0];
+
 u765_dpram #(8, 11) tinfo_ram
 (
-	.clock(clk_sys),
-
-	.address_a({tinfo_ds0,tinfo_hds,sd_buff_addr}),
+	.clock_a(clk_sd),
+	.address_a({tinfo_ds0_sd,tinfo_hds_sd,sd_buff_addr}),
 	.data_a(sd_buff_dout),
-	.wren_a(sd_buff_wr & sd_ack & sd_buff_type == UPD765_SD_BUFF_TRACKINFO),
+	.wren_a(sd_buff_wr & sd_ack & sd_buff_type_sd == UPD765_SD_BUFF_TRACKINFO),
 	.q_a(),
 
+	.clock_b(clk_sys),
 	.address_b({tinfo_ds0,tinfo_hds,tinfo_addr}),
 	.data_b(),
 	.wren_b(1'b0),
@@ -187,13 +219,13 @@ u765_dpram #(8, 11) tinfo_ram
 
 u765_dpram #(8, 9) sector_ram
 (
-	.clock(clk_sys),
-
+	.clock_a(clk_sd),
 	.address_a(sd_buff_addr),
 	.data_a(sd_buff_dout),
-	.wren_a(sd_buff_wr & sd_ack & sd_buff_type == UPD765_SD_BUFF_SECTOR),
+	.wren_a(sd_buff_wr & sd_ack & sd_buff_type_sd == UPD765_SD_BUFF_SECTOR),
 	.q_a(sd_buff_din),
 
+	.clock_b(clk_sys),
 	.address_b(buff_addr),
 	.data_b(buff_data_out),
 	.wren_b(buff_wr),
@@ -231,7 +263,7 @@ reg        i_write_prev;
 
 always @(posedge clk_sys) begin : sdcontrol
 
-		ack <= {ack[4:0], sd_ack};
+		ack <= {ack[4:0], sd_ack_sys};   // CPC4MEGA65: version de dominio core, ver puertos
 		if(ack[5:4] == 'b01)	begin
 			sd_rd <= 0;
 			sd_wr <= 0;
@@ -1468,15 +1500,20 @@ end
 
 endmodule
 
+// CPC4MEGA65: doble reloj. En MiSTer los dos puertos comparten "clock" porque el lado SD
+// y el lado FDC viven ambos en clk_sys. En M2M el lado SD (puerto A) corre con el reloj de
+// QNICE y el lado FDC (puerto B) con el del core, asi que cada puerto necesita el suyo.
+// Mismo patron que sd_card.sv de MiSTer (clock0/clock1 del altsyncram "sdbuf"), que es lo
+// que reutilizaron QL4M65 y C64MEGA65 sin tener que tocar nada.
 module u765_dpram #(parameter DATAWIDTH=8, ADDRWIDTH=12)
 (
-	input	                clock,
-
+	input	                clock_a,
 	input	[ADDRWIDTH-1:0] address_a,
 	input	[DATAWIDTH-1:0] data_a,
 	input	                wren_a,
 	output reg [DATAWIDTH-1:0] q_a,
 
+	input	                clock_b,
 	input	[ADDRWIDTH-1:0] address_b,
 	input	[DATAWIDTH-1:0] data_b,
 	input	                wren_b,
@@ -1485,7 +1522,7 @@ module u765_dpram #(parameter DATAWIDTH=8, ADDRWIDTH=12)
 
 logic [DATAWIDTH-1:0] ram[0:(1<<ADDRWIDTH)-1];
 
-always_ff@(posedge clock) begin
+always_ff@(posedge clock_a) begin
 	if(wren_a) begin
 		ram[address_a] <= data_a;
 		q_a <= data_a;
@@ -1494,7 +1531,7 @@ always_ff@(posedge clock) begin
 	end
 end
 
-always_ff@(posedge clock) begin
+always_ff@(posedge clock_b) begin
 	if(wren_b) begin
 		ram[address_b] <= data_b;
 		q_b <= data_b;
