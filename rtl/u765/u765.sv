@@ -57,6 +57,22 @@ module u765 #(parameter CYCLES = 20'd4000, SPECCY_SPEEDLOCK_HACK = 0)
 	input      [1:0] img_mounted, // signaling that new image has been mounted
 	input            img_wp,      // write protect. latched at img_mounted
 	input     [31:0] img_size,    // size of image in bytes
+
+	// CPC4MEGA65 (ver doc/m2m/exceptions.md). Este port reescribe la imagen EN LA RAM por
+	// detras, sin volver a montarla, y el modulo cachea la lista de sectores de cada pista:
+	// sin invalidarla sigue usando la de la imagen anterior. Un .dsk real del CPC lleva los
+	// sectores en orden fisico entrelazado y nosotros los colocamos en orden logico, asi que
+	// sale una permutacion fija - unas entradas del directorio bien y otras basura.
+	//
+	// SE INTENTO EN M4015 Y SALIO MAL, por dos motivos que ahora estan cerrados:
+	//   1. La cabecera de la pista 0 que escribiamos era basura (0xE5) por un desplazamiento
+	//      de una posicion en floppy_scan. Arreglado en M4021. La invalidacion no fallaba:
+	//      DESTAPABA eso, forzando a leer nuestras cabeceras de verdad.
+	//   2. La peticion se mantenia ~4 us desde fuera y pisaba secuencias en vuelo.
+	// Por eso ahora la peticion se LATCHEA y solo se aplica con el modulo en reposo.
+	input            tinfo_flush,
+	// Estado interno, para poder diagnosticar desde el volcado en vez de adivinar
+	output reg [15:0] dbg_state,
 	output reg[31:0] sd_lba,
 	output reg [1:0] sd_rd,
 	output reg [1:0] sd_wr,
@@ -330,6 +346,8 @@ always @(posedge clk_sys) begin : fdc
 	reg [1:0] image_wp;
 	reg       image_trackinfo_dirty[2];
 	reg       image_edsk[2]; //DSK - 0, EDSK - 1
+
+	reg       tinfo_flush_pend = 0;   // CPC4MEGA65: peticion de invalidacion latcheada
 	reg [1:0] image_scan_state[2];
 	reg[19:0] i_steptimer[2], i_rpm_timer[2][2];
 	reg [3:0] i_step_state[2]; //counting cycles for steptimer
@@ -421,6 +439,26 @@ always @(posedge clk_sys) begin : fdc
 			i_current_sector_pos[i] <= '{ 0, 0 };
 			i_secinfo_valid[i] <= '{ 0, 0 };
 		end
+	end
+
+	// CPC4MEGA65: estado interno hacia el diagnostico. Va aqui, dentro del bloque secuencial,
+	// porque en las declaraciones de arriba la mitad de estas señales todavia no existen.
+	dbg_state <= { 2'b00,
+	               i_secinfo_valid[0][1], i_secinfo_valid[0][0],
+	               image_scan_state[1], image_scan_state[0],
+	               tinfo_flush_pend, image_trackinfo_dirty[0], image_edsk[0],
+	               (state == COMMAND_IDLE), tinfo_lock, i_scan_lock,
+	               image_ready[1], image_ready[0] };
+
+	// CPC4MEGA65: invalidacion de la informacion de pista cacheada. La peticion se latchea y
+	// solo se aplica con el modulo EN REPOSO y sin el cerrojo de tinfo cogido, que es
+	// justamente lo que le faltaba al intento de M4015: aplicarla a saco, sostenida varios
+	// microsegundos, reiniciaba secuencias a mitad y colgaba hasta el caso que funcionaba.
+	if (tinfo_flush) tinfo_flush_pend <= 1;
+	if (tinfo_flush_pend && !tinfo_lock && state == COMMAND_IDLE) begin
+		image_trackinfo_dirty <= '{ 1, 1 };
+		i_secinfo_valid <= '{ '{ 0, 0}, '{ 0, 0} };
+		tinfo_flush_pend <= 0;
 	end
 
 	if (ce) begin
