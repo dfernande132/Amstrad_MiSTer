@@ -73,6 +73,8 @@ module u765 #(parameter CYCLES = 20'd4000, SPECCY_SPEEDLOCK_HACK = 0)
 	input            tinfo_flush,
 	// Estado interno, para poder diagnosticar desde el volcado en vez de adivinar
 	output reg [15:0] dbg_state,
+	// M5022: segundo instantaneo (secuenciadores internos), solo observacion
+	output reg [15:0] dbg_state2,
 	output reg[31:0] sd_lba,
 	output reg [1:0] sd_rd,
 	output reg [1:0] sd_wr,
@@ -90,7 +92,37 @@ module u765 #(parameter CYCLES = 20'd4000, SPECCY_SPEEDLOCK_HACK = 0)
 	input      [8:0] sd_buff_addr,
 	input      [7:0] sd_buff_dout,
 	output     [7:0] sd_buff_din,
-	input            sd_buff_wr
+	input            sd_buff_wr,
+
+	// CPC4MEGA65 M5100: UNIDAD FISICA (la disquetera interna del MEGA65 como A: o B:). Ver
+	// doc/m2m/exceptions.md. Para esa unidad el modulo NO usa la imagen EDSK ni la SD: cada
+	// sector se pide por (C,H,R,N) a fdc_phys.vhd, que lo lee del disquete, y la orden se
+	// queda esperando la respuesta (con sus ST1/ST2 reales). Escribir: los bytes del CPC van a
+	// un buffer de 512 y la orden no termina hasta que el sector esta grabado. FORMAT: los ID
+	// se entregan uno a uno y el ultimo graba la pista. Solo sectores de 512 bytes (N = 2).
+	// Protocolo: ph_req CONMUTA con cada peticion (el resto estable con ella); la respuesta
+	// esta lista cuando ph_done vuelve a valer lo mismo que ph_req.
+	input            ph_en,      // hay disquetera fisica
+	input            ph_drv,     // a que unidad va: 0 = A:, 1 = B:
+	input            ph_wp,      // pestana de proteccion del disquete
+	output reg       ph_req = 0,
+	output reg [1:0] ph_op,      // 0 leer, 1 escribir, 2 READ ID, 3 un ID de FORMAT
+	output reg [7:0] ph_c, ph_h, ph_r, ph_n,
+	output reg       ph_side,    // cabeza fisica (HD del comando)
+	output reg       ph_del,     // escribir con marca de datos borrados (F8)
+	output reg       ph_ffirst,  // FORMAT: primer ID de la pista
+	output reg       ph_flast,   // FORMAT: ultimo ID (graba la pista)
+	output reg [7:0] ph_fgap,    // FORMAT: GPL del comando
+	output reg [7:0] ph_ffill,   // FORMAT: byte de relleno (D)
+	output reg [7:0] ph_pcn,     // cilindro presente de la unidad fisica (la cabeza lo sigue)
+	input            ph_done,
+	input     [15:0] ph_err,     // ST2:ST1, 0 = bien
+	input            ph_deleted, // el campo de datos leido llevaba marca F8
+	input     [31:0] ph_id,      // READ ID: C,H,R,N
+	output     [8:0] ph_addr,    // byte del sector, lectura y escritura
+	input      [7:0] ph_q,       // byte leido, un ciclo despues de ph_addr
+	output           ph_we,
+	output     [7:0] ph_wd
 );
 
 /* verilator lint_off WIDTH */
@@ -195,7 +227,9 @@ typedef enum
  COMMAND_READ_RESULTS, // 42
 
  COMMAND_INVALID, // 43
- COMMAND_INVALID1
+ COMMAND_INVALID1,
+
+ COMMAND_PH_WAIT  // 45  CPC4MEGA65 M5100: esperando a la unidad fisica
 } state_t;
 
 // sector/trackinfo buffers
@@ -217,6 +251,16 @@ assign sd_sel_o = {sd_buff_type, tinfo_ds0, tinfo_hds};
 wire sd_buff_type_sd = sd_sel_sd_i[2];
 wire tinfo_ds0_sd    = sd_sel_sd_i[1];
 wire tinfo_hds_sd    = sd_sel_sd_i[0];
+
+// CPC4MEGA65 M5100: que unidad es la fisica. ph_ds = la de la orden en curso (ds0).
+wire [1:0] ph_is = { ph_en & ph_drv, ph_en & ~ph_drv };
+wire       ph_ds = ph_en & (ph_drv == ds0);
+// El byte que se entrega al CPC: del disquete para la unidad fisica, del buffer de sector
+// para la de imagen. ph_q llega un ciclo despues de ph_addr, igual que buff_data_in.
+wire [7:0] bdin  = ph_ds ? ph_q : buff_data_in;
+assign ph_addr = buff_addr;
+assign ph_we   = buff_wr & ph_ds;
+assign ph_wd   = buff_data_out;
 
 u765_dpram #(8, 11) tinfo_ram
 (
@@ -244,7 +288,7 @@ u765_dpram #(8, 9) sector_ram
 	.clock_b(clk_sys),
 	.address_b(buff_addr),
 	.data_b(buff_data_out),
-	.wren_b(buff_wr),
+	.wren_b(buff_wr & ~ph_ds),   // CPC4MEGA65 M5100: lo de la unidad fisica va a ph_wd
 	.q_b(buff_data_in)
 );
 
@@ -419,9 +463,12 @@ always @(posedge clk_sys) begin : fdc
 	reg i_mt;
 	//reg i_mfm;
 	reg i_sk;
+	reg [7:0] i_fgpl, i_fd;   // CPC4MEGA65 M5100: GPL y relleno de FORMAT (unidad fisica)
+	reg       i_ffirst;
 
 	buff_wait <= 0;
 	tinfo_wait <= 0;
+	ph_pcn <= pcn[ph_drv];    // CPC4MEGA65 M5100
 
 	//new image mounted
 	for(int i=0;i<2;i++) begin 
@@ -449,6 +496,9 @@ always @(posedge clk_sys) begin : fdc
 	               tinfo_flush_pend, image_trackinfo_dirty[0], image_edsk[0],
 	               (state == COMMAND_IDLE), tinfo_lock, i_scan_lock,
 	               image_ready[1], image_ready[0] };
+
+	// M5022: {unidad actual, sector_search_state, seek_state[1], seek_state[0], state[5:0]}
+	dbg_state2 <= { i_current_drive, sector_search_state, seek_state[1], seek_state[0], 6'(state) };
 
 	// CPC4MEGA65: invalidacion de la informacion de pista cacheada. La peticion se latchea y
 	// solo se aplica con el modulo EN REPOSO y sin el cerrojo de tinfo cogido, que es
@@ -572,7 +622,8 @@ always @(posedge clk_sys) begin : fdc
 			if (i_seek_start[i_current_drive]) begin
 				seek_state[i_current_drive] <= 1;
 				i_seek_start[i_current_drive] <= 0;
-			end else if (image_trackinfo_dirty[i_current_drive] && image_ready[i_current_drive] && !tinfo_lock)
+			end else if (image_trackinfo_dirty[i_current_drive] && image_ready[i_current_drive] && !tinfo_lock &&
+			             !ph_is[i_current_drive])   // CPC4MEGA65 M5100: la fisica no tiene imagen
 				seek_state[i_current_drive] <= 3; // reload trackinfo if the track changed
 
 			1: if (pcn[i_current_drive] == ncn[i_current_drive]) begin
@@ -676,16 +727,17 @@ always @(posedge clk_sys) begin : fdc
 		//sector search
 		case(sector_search_state)
 			0: // check for new sector data requests
-			if (!i_secinfo_valid[0][0] && image_ready[0]) begin
+			// CPC4MEGA65 M5100: nunca para la unidad fisica (~ph_is): no tiene imagen que recorrer
+			if (!i_secinfo_valid[0][0] && image_ready[0] && !ph_is[0]) begin
 				{sector_search_ds0, sector_search_hds} <= 2'b00;
 				sector_search_state <= 1;
-			end else if (!i_secinfo_valid[0][1] && image_ready[0]) begin
+			end else if (!i_secinfo_valid[0][1] && image_ready[0] && !ph_is[0]) begin
 				{sector_search_ds0, sector_search_hds} <= 2'b01;
 				sector_search_state <= 1;
-			end else if (!i_secinfo_valid[1][0] && image_ready[1]) begin
+			end else if (!i_secinfo_valid[1][0] && image_ready[1] && !ph_is[1]) begin
 				{sector_search_ds0, sector_search_hds} <= 2'b10;
 				sector_search_state <= 1;
-			end else if (!i_secinfo_valid[1][1] && image_ready[1]) begin
+			end else if (!i_secinfo_valid[1][1] && image_ready[1] && !ph_is[1]) begin
 				{sector_search_ds0, sector_search_hds} <= 2'b11;
 				sector_search_state <= 1;
 			end
@@ -882,10 +934,11 @@ always @(posedge clk_sys) begin : fdc
 			COMMAND_SENSE_INTERRUPT_STATUS1:
 			if (~old_rd & rd & a0) begin
 				if (int_state[0]) begin
-					m_data <= ( ncn[0] == pcn[0] && ready[0] && image_ready[0] ) ? 8'h20 : 8'he8; //drive A: interrupt
+					// CPC4MEGA65 M5100: la unidad fisica no tiene imagen (ph_is)
+					m_data <= ( ncn[0] == pcn[0] && ready[0] && (image_ready[0] | ph_is[0]) ) ? 8'h20 : 8'he8; //drive A: interrupt
 					state <= COMMAND_SENSE_INTERRUPT_STATUS2;
 				end else if (int_state[1]) begin
-					m_data <= ( ncn[1] == pcn[1] && ready[1] && image_ready[1] ) ? 8'h21 : 8'he9; //drive B: interrupt
+					m_data <= ( ncn[1] == pcn[1] && ready[1] && (image_ready[1] | ph_is[1]) ) ? 8'h21 : 8'he9; //drive B: interrupt
 					state <= COMMAND_SENSE_INTERRUPT_STATUS2;
 				end else begin
 					m_data <= 8'h80;
@@ -912,12 +965,13 @@ always @(posedge clk_sys) begin : fdc
 
 			COMMAND_SENSE_DRIVE_STATUS_RD:
 			if (~old_rd & rd & a0) begin
+				// CPC4MEGA65 M5100: para la unidad fisica, WP es la pestana real del disquete
 				m_data <= { 1'b0,
-							(ready[ds0] & image_wp[ds0]) | disk_changed[ds0], //bit6:WP (also "disc changed" latch)
+							ph_ds ? ph_wp : ((ready[ds0] & image_wp[ds0]) | disk_changed[ds0]), //bit6:WP (also "disc changed" latch)
 							available[ds0],//ready
-							image_ready[ds0] & !pcn[ds0],       //track 0
-							image_ready[ds0] & image_sides[ds0],//two sides
-							image_ready[ds0] & hds,             //head address
+							(image_ready[ds0] | ph_ds) & !pcn[ds0],       //track 0
+							ph_ds | (image_ready[ds0] & image_sides[ds0]),//two sides
+							(image_ready[ds0] | ph_ds) & hds,             //head address
 							1'b0,                               //us1
 							ds0 };                              //us0
 				disk_changed[ds0] <= 0;
@@ -963,7 +1017,8 @@ always @(posedge clk_sys) begin : fdc
 			COMMAND_SEEK_EXEC1:
 			if (~old_wr & wr & a0) begin
 				ncn[ds0] <= din;
-				if ((motor[ds0] && ready[ds0] && image_ready[ds0] && din<image_tracks[ds0]) || !din) begin
+				// CPC4MEGA65 M5100: la unidad fisica admite 0..83 (las que tiene la mecanica)
+				if ((motor[ds0] && ready[ds0] && (ph_ds ? din < 8'd84 : (image_ready[ds0] && din<image_tracks[ds0]))) || !din) begin
 					i_seek_start[ds0] <= 1;
 				end else begin
 					//Seek error
@@ -981,6 +1036,22 @@ always @(posedge clk_sys) begin : fdc
 			COMMAND_READ_ID1:
 			if (~old_wr & wr & a0) begin
 				ds0 <= din[0];
+				// CPC4MEGA65 M5100: unidad fisica. ds0 todavia no vale din[0]: se mira ph_is.
+				if (ph_is[din[0]]) begin
+					hds <= din[2];
+					if (~motor[din[0]] | ~ready[din[0]]) begin
+						status[0] <= 8'h48;       // NR: sin disquete o parado
+						status[1] <= 0;
+						status[2] <= 0;
+						state <= COMMAND_READ_RESULTS;
+					end else begin
+						ph_op   <= 2'd2;
+						ph_side <= din[2];
+						ph_req  <= ~ph_req;
+						m_status[UPD765_MAIN_RQM] <= 0;
+						state <= COMMAND_PH_WAIT;
+					end
+				end else
 				if (~motor[din[0]] | ~ready[din[0]] | ~image_ready[din[0]]) begin
 					status[0] <= 8'h40;
 					status[1] <= 8'b101;
@@ -1074,7 +1145,7 @@ always @(posedge clk_sys) begin : fdc
 			end
 
 			COMMAND_RW_DATA_EXEC:
-			if (i_write & image_wp[ds0]) begin
+			if (i_write & (ph_ds ? ph_wp : image_wp[ds0])) begin   // CPC4MEGA65 M5100
 				status[0] <= 8'h40;
 				status[1] <= 8'h02; //not writeable
 				status[2] <= 0;
@@ -1086,6 +1157,42 @@ always @(posedge clk_sys) begin : fdc
 
 			COMMAND_RW_DATA_EXEC1:
 			begin
+				// CPC4MEGA65 M5100: unidad fisica. Se vuelve aqui para cada sector de una orden
+				// multisector (EXEC8). Leer = pedir el sector y esperar; escribir = recoger primero
+				// los bytes del CPC (EXEC6/7) y pedir la grabacion al final (EXEC6).
+				if (ph_ds) begin
+					m_status[UPD765_MAIN_DIO] <= ~i_write;
+					i_sector_c <= i_c;
+					i_sector_h <= i_h;
+					i_sector_r <= i_r;
+					i_sector_n <= i_n;
+					ph_c    <= i_c;
+					ph_h    <= i_h;
+					ph_r    <= i_r;
+					ph_n    <= i_n;
+					ph_side <= hds;
+					ph_del  <= i_rw_deleted;
+					if (i_rtrack) begin
+						// READ TRACK no esta hecho para la unidad fisica
+						status[0] <= 8'h40;
+						status[1] <= 8'h04;
+						status[2] <= 0;
+						state <= COMMAND_READ_RESULTS;
+					end else if (i_write) begin
+						i_sector_st1 <= 0;
+						i_sector_st2 <= { 1'b0, i_rw_deleted, 6'd0 };  // ni CM ni error al terminar
+						i_bytes_to_read <= i_n ? SECTOR_SIZE(i_n, 16'hFFFF) : i_dtl;
+						i_sector_size <= 16'd512;
+						buff_addr <= 0;
+						i_timeout <= OVERRUN_TIMEOUT;
+						m_status[UPD765_MAIN_EXM] <= 1;
+						state <= COMMAND_RW_DATA_EXEC6;
+					end else begin
+						ph_op  <= 2'd0;
+						ph_req <= ~ph_req;
+						state  <= COMMAND_PH_WAIT;
+					end
+				end else
 				if (!image_trackinfo_dirty[ds0] && !tinfo_lock) begin
 					m_status[UPD765_MAIN_DIO] <= ~i_write;
 					if (i_rtrack) i_r <= 0;
@@ -1225,11 +1332,19 @@ always @(posedge clk_sys) begin : fdc
 			if (!sd_busy_sector & sd_rd_sector == 2'b00 & sd_wr_sector == 2'b00) begin
 				if (!i_bytes_to_read) begin
 					//end of the current sector
-					if (i_write && buff_addr && i_seek_pos < image_size[ds0]) begin
+					if (ph_ds & i_write) begin
+						// CPC4MEGA65 M5100: los 512 bytes ya estan en el buffer: a grabar
+						ph_op  <= 2'd1;
+						ph_req <= ~ph_req;
+						m_status[UPD765_MAIN_RQM] <= 0;
+						state  <= COMMAND_PH_WAIT;
+					end else begin
+					if (i_write && buff_addr && i_seek_pos < image_size[ds0] && !ph_ds) begin
 						i_write_prev <= 0;
 						sd_wr_sector[ds0] <= 1;
 					end
 					state <= COMMAND_RW_DATA_EXEC8;
+					end
 				end else if (!i_timeout) begin
 					status[0] <= 8'h40;
 					status[1] <= 8'h10; //overrun
@@ -1238,16 +1353,17 @@ always @(posedge clk_sys) begin : fdc
 				end else if (~m_status[UPD765_MAIN_RQM]) begin
 					/*if (i_byte_clk_en)*/ m_status[UPD765_MAIN_RQM] <= 1;
 				end else if (~i_write & ~old_rd & rd & a0 & ~buff_wait) begin
-					if (&buff_addr) begin
+					if (&buff_addr & ~ph_ds) begin   // CPC4MEGA65 M5100: la fisica no pide bloques
 						//sector continues on the next LBA
 						state <= COMMAND_RW_DATA_EXEC5;
 					end
 					//Speedlock: fuzz 'weak' sectors last bytes
 					//weak sector is cyl 0, head 0, sector 2
+					// CPC4MEGA65 M5100: bdin = byte del disquete para la unidad fisica
 					m_data <= (SPECCY_SPEEDLOCK_HACK &
 								i_sector == 2 & !pcn[ds0] & ~hds &
 								i_sector_st1[5] & i_sector_st2[5] & !i_bytes_to_read[14:4]) ?
-						 buff_data_in << next_weak_sector[ds0] : buff_data_in;
+						 bdin << next_weak_sector[ds0] : bdin;
 
 `ifdef U765_DEBUG
 					chksum <= chksum + buff_data_in;
@@ -1286,7 +1402,7 @@ always @(posedge clk_sys) begin : fdc
 					i_seek_pos <= i_seek_pos + 1'd1;
 				end
 				i_bytes_to_read <= i_bytes_to_read - 1'd1;
-				if (&buff_addr) begin
+				if (&buff_addr & ~ph_ds) begin   // CPC4MEGA65 M5100: la fisica graba en EXEC6
 					//sector continues on the next LBA
 					//so write out the current before reading the next
 					if (i_seek_pos < image_size[ds0]) begin
@@ -1301,8 +1417,9 @@ always @(posedge clk_sys) begin : fdc
 
 			//End of reading/writing sector, what's next?
 			COMMAND_RW_DATA_EXEC8:
-			if (!sd_busy_sector && sd_rd_sector == 2'b00 && sd_wr_sector == 2'b00 && 
-			    sector_byte_pos[ds0][hds] >= (sector_end_pos[ds0][hds] + (gap3[ds0][hds]>>2))) // in GAP3
+			if (!sd_busy_sector && sd_rd_sector == 2'b00 && sd_wr_sector == 2'b00 &&
+			    (ph_ds ||   // CPC4MEGA65 M5100: la fisica no emula la rotacion, ya ha esperado al disco
+			     sector_byte_pos[ds0][hds] >= (sector_end_pos[ds0][hds] + (gap3[ds0][hds]>>2)))) // in GAP3
 
 			begin
 `ifdef U765_DEBUG
@@ -1323,12 +1440,14 @@ always @(posedge clk_sys) begin : fdc
 					state <= COMMAND_READ_RESULTS;
 				end else begin
 					//read the next sector (multi-sector transfer)
-					if (i_mt & image_sides[ds0]) begin
+					// CPC4MEGA65 M5100: la unidad fisica tiene dos caras, cambia solo el bit 0 de H
+					// (~i_h invertiria los 8 bits) y vuelve a EXEC1, que pide el sector siguiente.
+					if (i_mt & (image_sides[ds0] | ph_ds)) begin
 						hds <= ~hds;
-						i_h <= ~i_h;
+						i_h <= ph_ds ? { i_h[7:1], ~i_h[0] } : ~i_h;
 					end
-					if (~i_mt | hds | ~image_sides[ds0]) i_r <= i_r + 1'd1;
-					state <= COMMAND_RW_DATA_EXEC2;
+					if (~i_mt | hds | ~(image_sides[ds0] | ph_ds)) i_r <= i_r + 1'd1;
+					state <= ph_ds ? COMMAND_RW_DATA_EXEC1 : COMMAND_RW_DATA_EXEC2;
 				end
 			end else begin
 				sd_rd_sector <= 0;
@@ -1340,10 +1459,12 @@ always @(posedge clk_sys) begin : fdc
 				int_state <= '{ 0, 0 };
 				if (~old_wr & wr & a0) begin
 					ds0 <= din[0];
+					hds <= din[2];   // CPC4MEGA65 M5100: la cara a formatear (y la del ST0)
 					state <= COMMAND_FORMAT_TRACK1;
 				end
 			end
 
+			// CPC4MEGA65 M5100: en la unidad fisica SI modifica el disquete (ver FORMAT_TRACK8)
 			COMMAND_FORMAT_TRACK1: //doesn't modify the media
 			if (~old_wr & wr & a0) begin
 				i_n <= din;
@@ -1359,14 +1480,30 @@ always @(posedge clk_sys) begin : fdc
 			COMMAND_FORMAT_TRACK3:
 			if (~old_wr & wr & a0) begin
 				//i_gpl <= din;
+				i_fgpl <= din;   // CPC4MEGA65 M5100
 				state <= COMMAND_FORMAT_TRACK4;
 			end
 
 			COMMAND_FORMAT_TRACK4:
 			if (~old_wr & wr & a0) begin
 				//i_d <= din;
+				i_fd     <= din;   // CPC4MEGA65 M5100
+				i_ffirst <= 1;
+				// CPC4MEGA65 M5100: la unidad fisica sin disquete o protegida termina aqui
+				if (ph_ds & (~motor[ds0] | ~ready[ds0])) begin
+					status[0] <= 8'h48;   // NR
+					status[1] <= 0;
+					status[2] <= 0;
+					state <= COMMAND_READ_RESULTS;
+				end else if (ph_ds & ph_wp) begin
+					status[0] <= 8'h40;
+					status[1] <= 8'h02;   // NW
+					status[2] <= 0;
+					state <= COMMAND_READ_RESULTS;
+				end else begin
 				m_status[UPD765_MAIN_EXM] <= 1;
 				state <= COMMAND_FORMAT_TRACK5;
+				end
 			end
 
 			COMMAND_FORMAT_TRACK5:
@@ -1397,6 +1534,23 @@ always @(posedge clk_sys) begin : fdc
 				i_n <= din;
 				i_sc <= i_sc - 1'd1;
 				i_r <= i_r + 1'd1;
+				if (ph_ds) begin
+					// CPC4MEGA65 M5100: el ID a la unidad fisica; el ultimo graba la pista
+					ph_op     <= 2'd3;
+					ph_c      <= i_c;
+					ph_h      <= i_h;
+					ph_r      <= i_r;
+					ph_n      <= din;
+					ph_side   <= hds;
+					ph_ffirst <= i_ffirst;
+					ph_flast  <= (i_sc == 8'd1);
+					ph_fgap   <= i_fgpl;
+					ph_ffill  <= i_fd;
+					ph_req    <= ~ph_req;
+					i_ffirst  <= 0;
+					m_status[UPD765_MAIN_RQM] <= 0;
+					state <= COMMAND_PH_WAIT;
+				end else
 				state <= COMMAND_FORMAT_TRACK5;
 			end
 
@@ -1459,6 +1613,17 @@ always @(posedge clk_sys) begin : fdc
 					7: begin
 							i_dtl <= din;
 							i_substate <= 0;
+							// CPC4MEGA65 M5100: unidad fisica sin disquete (o parada): NR, como un
+							// uPD765 real; tiene dos caras, asi que no hay "no side B"
+							if (ph_ds) begin
+								if (~motor[ds0] | ~ready[ds0]) begin
+									status[0] <= 8'h48;
+									status[1] <= 0;
+									status[2] <= 0;
+									state <= COMMAND_READ_RESULTS;
+								end else
+									state <= i_command;
+							end else
 							if (~motor[ds0] | ~ready[ds0] | ~image_ready[ds0]) begin
 								status[0] <= 8'h40;
 								status[1] <= 8'b101;
@@ -1529,6 +1694,71 @@ always @(posedge clk_sys) begin : fdc
 			if (~old_rd & rd & a0) begin
 				state <= COMMAND_IDLE;
 				m_data <= status[0];
+			end
+
+			// CPC4MEGA65 M5100: esperando a la unidad fisica. Sin tope de tiempo aqui: fdc_phys
+			// responde SIEMPRE (sus propios temporizadores, y un error si se apaga).
+			COMMAND_PH_WAIT:
+			if (ph_done == ph_req) begin
+				case (ph_op)
+				2'd0: // leer
+				begin
+					i_sector_st1 <= ph_err[7:0];
+					i_sector_st2 <= { ph_err[15], ph_deleted, ph_err[13:8] };   // CM = marca F8
+					if ((ph_err[7:0] & ~8'h20) != 0 || (ph_err[15:8] & ~8'h20) != 0) begin
+						// sin sector que entregar (MA, ND, WC...)
+						status[0] <= 8'h40;
+						status[1] <= ph_err[7:0];
+						status[2] <= ph_err[15:8];
+						state <= COMMAND_READ_RESULTS;
+					end else if (i_sk & (i_rw_deleted ^ ph_deleted)) begin
+						state <= COMMAND_RW_DATA_EXEC8;   // SK: se salta el sector
+					end else begin
+						// el sector (o con DE/DD, sus datos tal cual: el error sale en EXEC8)
+						i_bytes_to_read <= i_n ? SECTOR_SIZE(i_n, 16'hFFFF) : i_dtl;
+						i_sector_size <= 16'd512;
+						buff_addr <= 0;
+						buff_wait <= 1;
+						i_timeout <= OVERRUN_TIMEOUT;
+						m_status[UPD765_MAIN_EXM] <= 1;
+						state <= COMMAND_RW_DATA_EXEC6;
+					end
+				end
+				2'd1: // escribir
+					if (ph_err != 0) begin
+						status[0] <= 8'h40;
+						status[1] <= ph_err[7:0];
+						status[2] <= ph_err[15:8];
+						state <= COMMAND_READ_RESULTS;
+					end else
+						state <= COMMAND_RW_DATA_EXEC8;
+				2'd2: // READ ID
+				begin
+					if (ph_err != 0) begin
+						i_sector_c <= pcn[ds0];
+						i_sector_h <= { 7'd0, hds };
+						i_sector_r <= 0;
+						i_sector_n <= 0;
+						status[0] <= 8'h40;
+					end else begin
+						{ i_sector_c, i_sector_h, i_sector_r, i_sector_n } <= ph_id;
+						status[0] <= 0;
+					end
+					status[1] <= ph_err[7:0];
+					status[2] <= ph_err[15:8];
+					state <= COMMAND_READ_RESULTS;
+				end
+				2'd3: // un ID de FORMAT
+					if (ph_err != 0 || ph_flast) begin
+						status[0] <= ph_err != 0 ? 8'h40 : 8'h00;
+						status[1] <= ph_err[7:0];
+						status[2] <= ph_err[15:8];
+						state <= COMMAND_READ_RESULTS;
+					end else begin
+						m_status[UPD765_MAIN_RQM] <= 1;
+						state <= COMMAND_FORMAT_TRACK5;
+					end
+				endcase
 			end
 
 		endcase //status
