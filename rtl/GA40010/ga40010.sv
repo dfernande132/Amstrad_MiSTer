@@ -75,7 +75,17 @@ module ga40010 (
 	input        SNA_LOAD,
 	input  [4:0] SNA_INKSEL,
 	input [135:0] SNA_PALETTE,
-	input  [7:0] SNA_CONFIG
+	input  [7:0] SNA_CONFIG,
+
+	// CPC4MEGA65 (v1.5, M9 CPC+ fase 1): modo Plus. Con PLUS=0 todo es identico al original.
+	//   PLUS          : el video usa tintas identidad (pluma i -> codigo i, borde -> 16) para
+	//                   que PEN diga que pluma se pinta; la paleta de 12 bits la pone el ASIC
+	//                   fuera (CORE/vhdl/cpc_plus.vhd).
+	//   PLUS_UNLOCKED : ASIC desbloqueado; las escrituras 101xxxxx son RMR2 y el GA no las ve.
+	//   PEN           : {blank, codigo de color de 5 bits}, alineado con RED/GREEN/BLUE.
+	input        PLUS,
+	input        PLUS_UNLOCKED,
+	output [5:0] PEN
 );
 
 wire reset = ~RESET_N;
@@ -184,7 +194,7 @@ wire       reg_latch = (S[0] & S[7]) | (fast & ~E244_N);
 wire       reg_sel   = reg_latch & ~IORQ_N & ~A[15] & A[14] & M1_N;
 wire       ink_en    = reg_sel & ~D[7] & ~D[6];
 wire       border_en = reg_sel & ~D[7] &  D[6] &  inksel[4];
-wire       ctrl_en   = reg_sel &  D[7] & ~D[6];
+wire       ctrl_en   = reg_sel &  D[7] & ~D[6] & ~(PLUS_UNLOCKED & D[5]);
 wire       inkr_en   = reg_sel & ~D[7] &  D[6] & ~inksel[4];
 
 assign     irq_reset = ctrl_en & D[4];
@@ -239,6 +249,14 @@ end
 
 //////// VIDEO CONTROL ////////
 
+// CPC4MEGA65 (M9): tintas efectivas. En modo Plus, identidad; si no, las del GA.
+reg  [4:0] inkr_eff[16];
+wire [4:0] border_eff = PLUS ? 5'd16 : border;
+always @(*) begin
+	integer k;
+	for (k = 0; k < 16; k = k + 1) inkr_eff[k] = PLUS ? k[4:0] : inkr[k];
+end
+
 `ifdef VERILATOR
 video video(
 	.clk(clk_16),
@@ -274,15 +292,16 @@ video video_sync(
 //	.MODE_SYNC(~HSYNC_O),
 //	.MODE_SYNC_EN(1'b1),
 	.VIDEO(VIDEO_BUF),
-	.BORDER(border),
-	.INKR(inkr),
+	.BORDER(border_eff),
+	.INKR(inkr_eff),
 	.FORCE_BLANK(HCNTLT28 | HSYNC_I),
 	.BLUE_OE_N(BLUE_OE_N),
 	.BLUE(BLUE),
 	.GREEN_OE_N(GREEN_OE_N),
 	.GREEN(GREEN),
 	.RED_OE_N(RED_OE_N),
-	.RED(RED)
+	.RED(RED),
+	.PEN(PEN)
 );
 
 endmodule

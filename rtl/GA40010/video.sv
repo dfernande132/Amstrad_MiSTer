@@ -41,7 +41,8 @@ module video (
 	output reg GREEN_OE_N,
 	output reg GREEN,
 	output reg RED_OE_N,
-	output reg RED
+	output reg RED,
+	output reg [5:0] PEN   // CPC4MEGA65 (M9): {blank, codigo de color}, ver ga40010.sv
 );
 
 //////// VIDEO CONTROL ////////
@@ -135,7 +136,9 @@ always @(posedge clk, posedge FORCE_BLANK) begin
 		GREEN <= 0;
 		RED_OE_N <= 0;
 		RED <= 0;
+		PEN <= 6'b100000;
 	end else if (cen_16) begin
+		PEN <= {1'b0, colour};
 		BLUE_OE_N <= ~((colour[1] | colour[2]) & (colour[3] | colour[4]));
 		BLUE <= colour[0];
 		GREEN_OE_N <= (colour[1] & colour[2]) | ~(colour[1] | colour[2] | colour[3] | colour[4]);

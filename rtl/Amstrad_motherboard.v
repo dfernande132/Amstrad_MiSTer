@@ -97,7 +97,14 @@ module Amstrad_motherboard
 	output        ga_ready,
 	input         irq,
 	input         nmi,
-	output        cursor
+	output        cursor,
+
+	// CPC4MEGA65 (v1.5, M9 CPC+ fase 1). Con plus_mode=0 el motherboard es el original.
+	// El ASIC (MMU de cartucho, desbloqueo, paleta de 12 bits) vive fuera, en
+	// CORE/vhdl/cpc_plus.vhd; aqui solo se le pasa al Gate Array y se saca la pluma.
+	input         plus_mode,
+	input         plus_unlocked,
+	output  [5:0] ga_pen
 );
 
 wire crtc_shift;
@@ -289,7 +296,10 @@ ga40010 GateArray (
 	.SNA_LOAD(sna_load),
 	.SNA_INKSEL(sna_ga_inksel),
 	.SNA_PALETTE(sna_ga_palette),
-	.SNA_CONFIG(sna_ga_config)
+	.SNA_CONFIG(sna_ga_config),
+	.PLUS(plus_mode),
+	.PLUS_UNLOCKED(plus_unlocked),
+	.PEN(ga_pen)
 );
 
 Amstrad_MMU MMU
