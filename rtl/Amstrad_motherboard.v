@@ -38,6 +38,7 @@ module Amstrad_motherboard
 	input         crtc_type,
 	input         sync_filter,
 	input         no_wait,
+	input         plus_wait,  // CPC+ cartridge page-cache miss: hold the Z80
 
 	input         sna_load,
 	input [211:0] sna_cpu_dir,
@@ -156,7 +157,7 @@ T80pa CPU
 	.busrq_n(1),
 	.int_n(INT_n & ~irq),
 	.nmi_n(~nmi),
-	.wait_n(ready | (IORQ_n & MREQ_n) | no_wait), // workaround a bug in T80pa: should wait only in memory or io cycles
+	.wait_n((ready | (IORQ_n & MREQ_n) | no_wait) & ~plus_wait), // workaround a bug in T80pa: should wait only in memory or io cycles
 	.DIRSet(sna_load),
 	.DIR(sna_cpu_dir)
 );
