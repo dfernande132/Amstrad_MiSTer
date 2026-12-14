@@ -84,8 +84,10 @@ reg [7:0] ymreg[16];
 reg env_reset;
 always @(posedge CLK) begin
 	if(RESET) begin
+		// CPC4MEGA65 (v1.5, M9204): R7 vuelve a 0 como en el AY real ("reset all registers
+		// to 0"). Con R7 = FF el puerto A era salida y leer R14 daba 00: los cartuchos del
+		// CPC+, que leen el teclado sin programar R7, veian todas las teclas pulsadas.
 		ymreg     <= '{default:0};
-		ymreg[7]  <= '1;
 		addr      <= '0;
 		env_reset <= 0;
 	end else if(SNA_LOAD) begin
