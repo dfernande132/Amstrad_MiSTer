@@ -42,7 +42,8 @@ module video (
 	output reg GREEN,
 	output reg RED_OE_N,
 	output reg RED,
-	output reg [5:0] PEN   // CPC4MEGA65 (M9): {blank, codigo de color}, ver ga40010.sv
+	output reg [5:0] PEN,  // CPC4MEGA65 (M9): {blank, codigo de color}, ver ga40010.sv
+	output reg DISP        // CPC4MEGA65 (M9): el pixel de PEN es de pantalla (no borde)
 );
 
 //////// VIDEO CONTROL ////////
@@ -127,6 +128,14 @@ generate
 endgenerate
 
 /////////// RGB DECODER ////////////
+
+// CPC4MEGA65 (M9): u1008 es la zona visible tal y como la ve la mezcla de color; llega a PEN
+// tres cen_16 despues (ink_sel/border_sel, INK, PEN)
+reg [1:0] disp_d;
+always @(posedge clk) if (cen_16) begin
+	disp_d <= {disp_d[0], u1008};
+	DISP   <= disp_d[1] & ~FORCE_BLANK;
+end
 
 always @(posedge clk, posedge FORCE_BLANK) begin
 	if (FORCE_BLANK) begin

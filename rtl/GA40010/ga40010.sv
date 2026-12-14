@@ -85,7 +85,8 @@ module ga40010 (
 	//   PEN           : {blank, codigo de color de 5 bits}, alineado con RED/GREEN/BLUE.
 	input        PLUS,
 	input        PLUS_UNLOCKED,
-	output [5:0] PEN
+	output [5:0] PEN,
+	output       DISP     // CPC4MEGA65 (M9): el pixel de PEN es de pantalla, no de borde
 );
 
 wire reset = ~RESET_N;
@@ -301,7 +302,8 @@ video video_sync(
 	.GREEN(GREEN),
 	.RED_OE_N(RED_OE_N),
 	.RED(RED),
-	.PEN(PEN)
+	.PEN(PEN),
+	.DISP(DISP)
 );
 
 endmodule

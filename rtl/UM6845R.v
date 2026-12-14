@@ -43,7 +43,14 @@ module UM6845R
 	output           CURSOR,
 
 	output    [13:0] MA,
-	output     [4:0] RA
+	output     [4:0] RA,
+
+	// CPC4MEGA65 (v1.5, M9): CPC+ ASIC. SPLT=0 desactiva la pantalla partida.
+	input            PLUS,
+	input      [7:0] SPLT,      // linea {VC[4:0], RC[2:0]} tras la que se parte
+	input     [13:0] SSA,       // direccion de inicio de la parte de abajo (formato R12/R13)
+	output     [6:0] ROW,       // contador de filas de caracter (VC)
+	output           IN_ADJ     // en el ajuste vertical (R5)
 );
 
 /* verilator lint_off WIDTH */
@@ -204,6 +211,11 @@ always @(posedge CLOCK) begin
 	end
 end
 
+assign ROW = row;
+assign IN_ADJ = in_adj;
+// CPC4MEGA65 (v1.5, M9): la linea siguiente a SPLT empieza en SSA (ASIC del CPC+)
+wire split_now = PLUS && SPLT != 8'd0 && !in_adj && {row[4:0], line[2:0]} == SPLT;
+
 wire CRTC1_reload =  CRTC_TYPE & (frame_new | (~line_last & !row & !hcc_next)); //CRTC1 reloads addr on every line of 1st row
 wire CRTC0_reload = ~CRTC_TYPE & frame_new;
 wire row_addr_save = hcc == R1_h_displayed && (CRTC_TYPE ? line_last : line_last_r);
@@ -224,6 +236,10 @@ always @(posedge CLOCK) begin
 		end
 		if(CRTC1_reload) begin
 			row_addr_r <= {R12_start_addr_h, R13_start_addr_l};
+		end
+		if(hcc_last & split_now & !frame_new) begin
+			row_addr   <= SSA;
+			row_addr_r <= SSA;
 		end
 	end
 end

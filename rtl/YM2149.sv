@@ -65,7 +65,12 @@ module YM2149
 
 	input        SNA_LOAD,
 	input  [3:0] SNA_ADDR,
-	input [127:0] SNA_REGS
+	input [127:0] SNA_REGS,
+
+	// CPC4MEGA65 (v1.5, M9): escritura directa del DMA del CPC+ (no toca el registro elegido)
+	input        DMA_WE,
+	input  [3:0] DMA_REG,
+	input  [7:0] DMA_DATA
 );
 
 assign ACTIVE  = ~ymreg[7][5:0];
@@ -90,7 +95,11 @@ always @(posedge CLK) begin
 		env_reset <= 1;
 	end else begin
 		env_reset <= 0;
-		if(BDIR) begin
+		if(DMA_WE) begin
+			ymreg[DMA_REG] <= DMA_DATA;
+			env_reset <= (DMA_REG == 13);
+		end
+		else if(BDIR) begin
 			if(BC) addr <= DI;
 			else if(!addr[7:4]) begin
 				ymreg[addr[3:0]] <= DI;

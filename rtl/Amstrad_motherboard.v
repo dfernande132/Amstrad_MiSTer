@@ -105,7 +105,25 @@ module Amstrad_motherboard
 	// CORE/vhdl/cpc_plus.vhd; aqui solo se le pasa al Gate Array y se saca la pluma.
 	input         plus_mode,
 	input         plus_unlocked,
-	output  [5:0] ga_pen
+	output  [5:0] ga_pen,
+
+	// CPC4MEGA65 (v1.5, M9 fases 2 y 3): lo que el ASIC (cpc_plus.vhd) necesita ver y tocar.
+	// Con plus_mode=0 nada de esto cambia el comportamiento.
+	output        ga_disp,        // el pixel de ga_pen es de pantalla (no borde)
+	output        ga_int,         // peticion de interrupcion del contador de 52 lineas del GA
+	output        crtc_hsync,     // HSYNC/VSYNC del CRTC, sin filtrar
+	output        crtc_vsync,
+	output  [6:0] crtc_row,       // VC
+	output  [4:0] crtc_ra,        // RC
+	output        crtc_in_adj,
+	input   [7:0] plus_splt,      // pantalla partida (&6801)
+	input  [13:0] plus_ssa,       // inicio de la parte de abajo (&6802/&6803)
+	input   [2:0] plus_vscroll,   // SSCR bits 6-4
+	input         plus_int,       // interrupcion del ASIC (raster programable o DMA)
+	input         plus_ga_int_off,// PRI <> 0: la interrupcion del GA no llega al Z80
+	input         plus_psg_we,    // DMA: escritura directa en el AY
+	input   [3:0] plus_psg_reg,
+	input   [7:0] plus_psg_data
 );
 
 wire crtc_shift;
@@ -155,7 +173,7 @@ T80pa CPU
 	.rfsh_n(RFSH_n),
 
 	.busrq_n(1),
-	.int_n(INT_n & ~irq),
+	.int_n((INT_n | plus_ga_int_off) & ~plus_int & ~irq),
 	.nmi_n(~nmi),
 	.wait_n((ready | (IORQ_n & MREQ_n) | no_wait) & ~plus_wait), // workaround a bug in T80pa: should wait only in memory or io cycles
 	.DIRSet(sna_load),
@@ -193,10 +211,23 @@ UM6845R CRTC
 	.CURSOR(cursor),
 
 	.MA(MA),
-	.RA(RA)
+	.RA(RA),
+
+	.PLUS(plus_mode),
+	.SPLT(plus_splt),
+	.SSA(plus_ssa),
+	.ROW(crtc_row),
+	.IN_ADJ(crtc_in_adj)
 );
 
-wire [14:0] crtc_vram_addr = {MA[13:12], RA[2:0], MA[9:0]};
+assign crtc_hsync = crtc_hs;
+assign crtc_vsync = crtc_vs;
+assign crtc_ra    = RA;
+assign ga_int     = ~INT_n;
+
+// CPC4MEGA65 (v1.5, M9): scroll vertical fino del CPC+ (SSCR bits 6-4) sobre la linea del caracter
+wire  [2:0] ra_eff = plus_mode ? RA[2:0] + plus_vscroll : RA[2:0];
+wire [14:0] crtc_vram_addr = {MA[13:12], ra_eff, MA[9:0]};
 
 reg vram_bs;
 reg [7:0] vram_d;
@@ -300,7 +331,8 @@ ga40010 GateArray (
 	.SNA_CONFIG(sna_ga_config),
 	.PLUS(plus_mode),
 	.PLUS_UNLOCKED(plus_unlocked),
-	.PEN(ga_pen)
+	.PEN(ga_pen),
+	.DISP(ga_disp)
 );
 
 Amstrad_MMU MMU
@@ -380,7 +412,11 @@ YM2149 PSG
 
 	.SNA_LOAD(sna_load),
 	.SNA_ADDR(sna_psg_addr),
-	.SNA_REGS(sna_psg_regs)
+	.SNA_REGS(sna_psg_regs),
+
+	.DMA_WE(plus_psg_we),
+	.DMA_REG(plus_psg_reg),
+	.DMA_DATA(plus_psg_data)
 );
 
 // CPC4MEGA65 exception (ver doc/m2m/exceptions.md): submodulo "hid" original quitado -
