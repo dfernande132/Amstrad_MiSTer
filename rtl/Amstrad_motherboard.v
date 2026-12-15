@@ -340,7 +340,10 @@ Amstrad_MMU MMU
 	.CLK(clk),
 	.reset(reset),
 	.ram64k(ram64k),
-	.romen_n(romen_n),
+	// CPC4MEGA65 (v1.5, M9205): en el 6128+ las ROM las pone el ASIC (cpc_plus.vhd), que puede
+	// llevar la baja a &4000 o &8000. Si la MMU viera el romen del Gate Array, con la ROM baja
+	// activa leeria la RAM de &0000-&3FFF en otro sitio (Burnin' Rubber se colgaba al empezar).
+	.romen_n(romen_n | plus_mode),
 	.rom_map(rom_map),
 	.A(A),
 	.D(D),
