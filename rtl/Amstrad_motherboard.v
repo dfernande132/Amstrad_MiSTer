@@ -217,7 +217,8 @@ UM6845R CRTC
 	.SPLT(plus_splt),
 	.SSA(plus_ssa),
 	.ROW(crtc_row),
-	.IN_ADJ(crtc_in_adj)
+	.IN_ADJ(crtc_in_adj),
+	.VSCROLL(plus_mode ? plus_vscroll : 3'd0)
 );
 
 assign crtc_hsync = crtc_hs;

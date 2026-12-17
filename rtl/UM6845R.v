@@ -50,7 +50,8 @@ module UM6845R
 	input      [7:0] SPLT,      // linea {VC[4:0], RC[2:0]} tras la que se parte
 	input     [13:0] SSA,       // direccion de inicio de la parte de abajo (formato R12/R13)
 	output     [6:0] ROW,       // contador de filas de caracter (VC)
-	output           IN_ADJ     // en el ajuste vertical (R5)
+	output           IN_ADJ,    // en el ajuste vertical (R5)
+	input      [2:0] VSCROLL    // SSCR bits 6-4 (scroll vertical fino)
 );
 
 /* verilator lint_off WIDTH */
@@ -216,9 +217,16 @@ assign IN_ADJ = in_adj;
 // CPC4MEGA65 (v1.5, M9): la linea siguiente a SPLT empieza en SSA (ASIC del CPC+)
 wire split_now = PLUS && SPLT != 8'd0 && !in_adj && {row[4:0], line[2:0]} == SPLT;
 
-wire CRTC1_reload =  CRTC_TYPE & (frame_new | (~line_last & !row & !hcc_next)); //CRTC1 reloads addr on every line of 1st row
-wire CRTC0_reload = ~CRTC_TYPE & frame_new;
-wire row_addr_save = hcc == R1_h_displayed && (CRTC_TYPE ? line_last : line_last_r);
+// CPC4MEGA65 (v1.6): en el CPC+ (CRTC del ASIC, tipo 3) el puntero de fila avanza cuando la linea
+// ya desplazada por el scroll vertical (RA + SSCR[6:4], 3 bits bajos) llega a R9, asi la fila
+// cambia antes de que el scroll vuelva RA a 0; y la direccion R12/R13 solo se recarga al empezar
+// la pantalla (no en cada linea de la fila 0, que es cosa del tipo 1).
+wire [4:0] ra_scrolled = {line[4:3], line[2:0] + VSCROLL};
+wire CRTC1_reload =  CRTC_TYPE & ~PLUS & (frame_new | (~line_last & !row & !hcc_next)); //CRTC1 reloads addr on every line of 1st row
+wire CRTC0_reload = (~CRTC_TYPE | PLUS) & frame_new;
+wire row_addr_save = hcc == R1_h_displayed &&
+                     (PLUS ? (!in_adj && ra_scrolled >= R9_v_max_line) :
+                             (CRTC_TYPE ? line_last : line_last_r));
 
 // address
 reg  [13:0] row_addr;   // saved pointer
