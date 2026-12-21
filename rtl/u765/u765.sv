@@ -369,12 +369,16 @@ reg  [7:0] m_data;    //data register
 
 assign dout = a0 ? m_data : m_status;
 
+// CPC4MEGA65 (v1.7, auditoria A1-08): logical_size se asigna en el cuerpo. Con el inicializador
+// en la declaracion, el estandar lo evalua una sola vez (funcion estatica); Vivado lo hacia en
+// cada llamada, pero un simulador no tiene por que. Igual que el fork de renaudguerin.
 function [15:0] SECTOR_SIZE;
 	input [3:0] n;
 	input [15:0] stored_size;
+	reg [15:0] logical_size;
 	begin
-		reg [15:0] logical_size = (16'h80 << (n[3] ? 4'h8 : n[2:0]));
-		return (logical_size < stored_size ? logical_size : stored_size);
+		logical_size = (16'h80 << (n[3] ? 4'h8 : n[2:0]));
+		SECTOR_SIZE = logical_size < stored_size ? logical_size : stored_size;
 	end
 endfunction
 
@@ -591,6 +595,9 @@ always @(posedge clk_sys) begin : fdc
 		sd_rd_tinfo <= 0;
 		sd_rd_sector <= 0;
 		sd_wr_sector <= 0;
+		// CPC4MEGA65 (v1.7, A1-05): un reset en mitad de un WRITE no deja un pulso de escritura
+		// pendiente en sector_ram ni en la unidad fisica (ph_we) (renaudguerin 2c3e1b90)
+		buff_wr <= 0;
 		m_status <= 8'h80;
 		state <= COMMAND_IDLE;
 		status[0] <= 0;
@@ -791,7 +798,8 @@ always @(posedge clk_sys) begin : fdc
 						5: sector_st2[sector_search_ds0][sector_search_hds] <= tinfo_data;
 						6: if (image_edsk[sector_search_ds0]) sector_length[sector_search_ds0][sector_search_hds][7:0] <= tinfo_data;
 						7: begin
-								if (image_edsk[ds0]) sector_length[sector_search_ds0][sector_search_hds][15:8] <= tinfo_data;
+								// CPC4MEGA65 (v1.7, A1-03): la unidad que se recorre, no la de la orden (renaudguerin 9cd8df92)
+								if (image_edsk[sector_search_ds0]) sector_length[sector_search_ds0][sector_search_hds][15:8] <= tinfo_data;
 								sector_search_state <= 4;
 							end
 					endcase
@@ -874,8 +882,11 @@ always @(posedge clk_sys) begin : fdc
 			end
 		end
 
-		m_status[UPD765_MAIN_D0B] <= seek_state[0] == 1 | seek_state[0] == 2;
-		m_status[UPD765_MAIN_D1B] <= seek_state[1] == 1 | seek_state[0] == 2;
+		// CPC4MEGA65 (v1.7, A1-02 y A1-04): D1B miraba seek_state[0] (la unidad A), y los dos bits
+		// bajaban al acabar el SEEK; en el uPD765 siguen altos hasta el SENSE INTERRUPT STATUS
+		// (renaudguerin ef80e4fd y f572ce6f).
+		m_status[UPD765_MAIN_D0B] <= seek_state[0] == 1 | seek_state[0] == 2 | int_state[0];
+		m_status[UPD765_MAIN_D1B] <= seek_state[1] == 1 | seek_state[1] == 2 | int_state[1];
 		m_status[UPD765_MAIN_CB] <= state != COMMAND_IDLE;
 
 `ifdef U765_DEBUG
@@ -1442,9 +1453,11 @@ always @(posedge clk_sys) begin : fdc
 					//read the next sector (multi-sector transfer)
 					// CPC4MEGA65 M5100: la unidad fisica tiene dos caras, cambia solo el bit 0 de H
 					// (~i_h invertiria los 8 bits) y vuelve a EXEC1, que pide el sector siguiente.
+					// CPC4MEGA65 (v1.7, A1-07): tambien en la imagen cambia solo el bit 0 de H. ~i_h
+					// pasaba de H=0 a H=FF y la lectura MT de la segunda cara daba "No Data".
 					if (i_mt & (image_sides[ds0] | ph_ds)) begin
 						hds <= ~hds;
-						i_h <= ph_ds ? { i_h[7:1], ~i_h[0] } : ~i_h;
+						i_h <= { i_h[7:1], ~i_h[0] };
 					end
 					if (~i_mt | hds | ~(image_sides[ds0] | ph_ds)) i_r <= i_r + 1'd1;
 					state <= ph_ds ? COMMAND_RW_DATA_EXEC1 : COMMAND_RW_DATA_EXEC2;
